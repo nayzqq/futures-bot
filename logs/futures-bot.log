@@ -19,3 +19,12 @@
 2026-11-15 04:49:02 INFO    futures-bot.collectors.market: MEXC: получено 1081 USDT-perp тикеров
 2026-11-15 04:49:07 INFO    futures-bot.run_once: Собрано сигналов: market=8 rss=98 reddit=0 liq=0
 2026-11-15 04:49:07 INFO    futures-bot.run_once: Алертов нет (нужно совпадение минимум 2 категорий сигналов).
+2026-11-30 03:40:13 INFO    futures-bot.service: Исключено из трекинга (нет фьючерса/не монета): ['FIGR_HELOC', 'USDC', 'USDT']
+2026-11-30 03:40:14 INFO    futures-bot.collectors.market: MEXC: получено 1097 USDT-perp тикеров
+2026-11-30 03:40:14 INFO    futures-bot.collectors.market: Новые листинги на mexc: AMDL, ANFSTOCK, ARTYSTOCK, BURLSTOCK, CCJSTOCK, CHTRSTOCK, CISTOCK, CLSTOCK, CSXSTOCK, DANGOTESTOCK, DCTY, DKSSTOCK, DLTRSTOCK, DUKSTOCK, ENTGSTOCK, FIONA, HUMSTOCK, IBIT, JEPQ, JNJSTOCK, KYMRSTOCK, MAGS, MDLNSTOCK, MONTRA, NIOSTOCK, ORLYSTOCK, SCHWSTOCK, SLSSTOCK, SMTCSTOCK, SSPC, TSNSTOCK, TTSTOCK, VIKSTOCK, VRSKSTOCK, VT, VXX, XLF
+2026-11-30 03:40:18 WARNING futures-bot.operations: Сбор без биржевых данных, подряд: 1
+2026-11-30 03:40:18 INFO    futures-bot.run_once: Собрано сигналов: {'market': 0, 'rss': 76, 'reddit': 0, 'liq': 0}; снапшотов=0
+2026-11-30 03:40:18 INFO    futures-bot.operations: Создан бэкап БД: futures_bot-20261130.db
+2026-11-30 03:42:50 INFO    futures-bot.service: Исключено из трекинга (нет фьючерса/не монета): ['FIGR_HELOC', 'USDC', 'USDT']
+2026-11-30 03:42:51 INFO    futures-bot.collectors.market: MEXC: получено 1097 USDT-perp тикеров
+2026-11-30 03:42:54 INFO    futures-bot.run_once: Собрано сигналов: {'market': 0, 'rss': 76, 'reddit': 0, 'liq': 0}; снапшотов=7

@@ -12,6 +12,7 @@ import alert_engine
 import config
 import db
 import markets
+import paper
 from collectors import (
     feargreed_collector,
     liq_collector,
@@ -29,6 +30,7 @@ class CycleResult:
 
     counts: dict = field(default_factory=dict)
     alerts: list = field(default_factory=list)
+    market_snapshots: int = 0
 
 
 def probe_exchanges() -> dict:
@@ -63,6 +65,7 @@ def collect_signals(aliases: dict | None = None,
         logger.info("Исключено из трекинга (нет фьючерса/не монета): %s",
                     sorted(tracked - valid))
 
+    snapshots_before = db.snapshot_count()
     counts = {
         "market": market_collector.collect(valid),
         "rss": rss_collector.collect(aliases),
@@ -72,7 +75,16 @@ def collect_signals(aliases: dict | None = None,
     feargreed_collector.fetch()
 
     alerts = alert_engine.check_alerts(sorted(valid))
-    return CycleResult(counts=counts, alerts=alerts)
+    # Фаза 2: бумажный счёт живёт в том же цикле — открываем позиции по
+    # свежим принятым алертам и закрываем по стопу/тейку/таймауту.
+    if getattr(config, "PAPER_ENABLED", True):
+        try:
+            paper.open_for_new_alerts()
+            paper.update_open_positions()
+        except Exception as exc:  # noqa: BLE001 - счёт не должен ронять сбор
+            logger.error("Бумажный счёт: %s", operations.safe_error(exc))
+    return CycleResult(counts=counts, alerts=alerts,
+                       market_snapshots=db.snapshot_count() - snapshots_before)
 
 
 def _excluded(ticker: str) -> bool:

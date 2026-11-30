@@ -12,6 +12,8 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import config
 import db
 import markets
+import backtest
+import paper
 from collectors import market_collector
 
 logging.basicConfig(level=logging.INFO)
@@ -37,6 +39,9 @@ def _help_text() -> str:
         "• <b>/position BTC 10 500</b> — считать размер позиции: стоп (%), риск (%), бюджет ($)\n"
         "• <b>/trades</b> — журнал твоих сделок, который ты ведёшь кнопками под алертом\n"
         "• <b>/stats</b> — точность: сколько сделок закрыто и сколько из них в плюс\n"
+        "• <b>/backtest</b> — точность прогнозов на истории (Фаза 1)\n"
+        "• <b>/paper</b> — бумажный счёт: баланс, открытые позиции, PnL\n"
+        "• <b>/paper close ID</b> — закрыть бумажную позицию вручную\n"
         "• <b>/status</b> — статистика сигналов за 24ч\n"
         "• <b>/help</b> — это сообщение"
     )
@@ -293,6 +298,41 @@ async def cmd_stats(message: Message):
     await message.answer("\n".join(lines))
 
 
+@dp.message(Command("paper"))
+async def cmd_paper(message: Message):
+    """Бумажный счёт (Фаза 2): /paper — сводка, /paper close ID — закрыть.
+    Счёт открывается автоматически по каждому принятому алерту и проверяет
+    стратегию на виртуальные деньги — до реальной торговли."""
+    args = message.text.split()
+    if len(args) >= 3 and args[1].lower() == "close":
+        try:
+            trade_id = int(args[2])
+        except ValueError:
+            await message.answer("ID позиции должен быть числом, например <code>/paper close 3</code>.")
+            return
+        trade = paper.request_close(trade_id)
+        if not trade:
+            await message.answer(f"Позиции #{trade_id} нет или она уже закрыта.")
+            return
+        if trade["closed_at"]:
+            reason = paper.REASON_LABELS.get(trade["exit_reason"], trade["exit_reason"] or "")
+            pnl = trade["pnl"] or 0.0
+            await message.answer(
+                f"Закрыл бумажную позицию #{trade_id}: <b>{trade['coin']}</b> "
+                f"({reason}), PnL <b>{pnl:+.2f}$</b>."
+            )
+        return
+
+    if len(args) == 2 and args[1].lower() == "close":
+        await message.answer("Укажи ID позиции, например <code>/paper close 3</code>.")
+        return
+
+    if not getattr(config, "PAPER_ENABLED", True):
+        await message.answer("Бумажный счёт выключен (PAPER_ENABLED=false в .env).")
+        return
+    await message.answer(paper.format_account())
+
+
 @dp.message(Command("status"))
 async def cmd_status(message: Message):
     coins = db.get_tracked_coins()
@@ -308,6 +348,80 @@ async def cmd_status(message: Message):
         lines.append(f"<b>{coin}</b>: {len(rows)} сигналов (🚀{up} / 🔻{down}) за 24ч")
 
     await message.answer("\n".join(lines))
+
+
+@dp.message(Command("backtest"))
+async def cmd_backtest(message: Message):
+    """Точность прогнозов на истории: /backtest [дней] [горизонт]
+    Проверяет, какие сигналы реально сработали: для каждого принятого алерта
+    смотрит, ушла ли цена в сторону сигнала на горизонтах 15m/1h/4h/24h.
+    Это Фаза 1: считаем результат бота, а не обещаем заработок."""
+    args = message.text.split()
+    try:
+        days = float(args[1]) if len(args) > 1 else 7
+        horizon = args[2] if len(args) > 2 else "1h"
+    except ValueError:
+        await message.answer("Формат: <code>/backtest [дней] [горизонт]</code>, "
+                             "например <code>/backtest 7 1h</code>.")
+        return
+    if horizon not in (*backtest.HORIZONS, "all"):
+        await message.answer(
+            f"Горизонт должен быть одним из: {', '.join(backtest.HORIZONS)} или all."
+        )
+        return
+    await message.answer("⏳ Считаю точность прогнозов, это на пару секунд…")
+    try:
+        report = backtest.analyze(days=days, horizon=horizon, source="alerts")
+    except ValueError as exc:
+        await message.answer(f"Ошибка: {exc}")
+        return
+    if report.get("total") == 0:
+        await message.answer(
+            "За этот период в журнале нет принятых алертов — данных не хватает.\n"
+            "Бот копит историю в alert_log: алерты появятся при совпадении "
+            "≥2 категорий, и тогда /backtest покажет честную точность.\n"
+            "Сейчас в журнале: " + _alert_log_summary()
+        )
+        return
+    await message.answer(
+        f"<b>Точность прогнозов ({days:.0f} дн., горизонт {horizon})</b>\n\n"
+        + format_backtest_report(report),
+        disable_web_page_preview=True,
+    )
+
+
+def _alert_log_summary() -> str:
+    """Короткая сводка журнала алертов для пустого отчёта."""
+    stats = db.get_alert_stats()
+    return (f"принято {stats['accepted']}, отклонено фильтрами {stats['rejected']}, "
+            f"средняя сила {stats['avg_strength']:.0f}" if stats["accepted"]
+            else f"принято 0, отклонено {stats['rejected']}")
+
+
+def format_backtest_report(report: dict) -> str:
+    """Компактный читаемый отчёт для Telegram из словаря backtest.analyze()."""
+    horizons = report.get("horizons", {})
+    lines = []
+    for h, data in horizons.items():
+        if not data:
+            continue
+        evaluated = data.get("evaluated", 0)
+        if evaluated == 0:
+            continue  # горизонт не оценён — данных по нему нет
+        hit = data.get("successful", 0)
+        total = evaluated or data.get("total", 0)
+        acc = hit / total * 100 if total else 0
+        acc_txt = f"{acc:.0f}%" if data.get("accuracy_pct") is not None else "данных нет"
+        pf = data.get("profit_factor")
+        pf_txt = f"{pf:.2f}" if pf is not None else "н/д"
+        lines.append(
+            f"<b>{h}</b>: сработало {hit}/{total} ({acc_txt})\n"
+            f"    Средний net: {data.get('expected_net_return_pct', 0) if data.get('expected_net_return_pct') is not None else 'н/д'}% "
+            f"| PF: {pf_txt}"
+        )
+    if not lines:
+        return "Данных по оценке сигналов пока нет — проверено 0."
+    return "\n".join(lines)
 
 
 async def send_alert(text: str):
@@ -388,6 +502,44 @@ async def on_trade_callback(callback: CallbackQuery):
 
 async def start_polling():
     await dp.start_polling(bot)
+
+
+async def send_heartbeat(text: str) -> bool:
+    """Доставляет служебное сообщение (heartbeat/ежедневный отчёт) всем
+    подписчикам + в дефолтный chat. Возвращает True, если хоть куда-то
+    ушло (используется для отметки «отправлено» в operational_state)."""
+    recipients = {chat for chat, _ in db.get_all_subscribed_chats()}
+    if config.TELEGRAM_CHAT_ID:
+        recipients.add(int(config.TELEGRAM_CHAT_ID))
+    if not recipients:
+        logger.warning("Нет получателей для служебного сообщения")
+        return False
+    ok = False
+    for chat_id in recipients:
+        for attempt in range(1, 4):
+            try:
+                await bot.send_message(
+                    chat_id=chat_id, text=text,
+                    disable_web_page_preview=True,
+                )
+                ok = True
+                break
+            except Exception as e:  # noqa: BLE001
+                if attempt == 3:
+                    logger.error(
+                        "Не удалось доставить служебное сообщение в %s: %s",
+                        chat_id, type(e).__name__,
+                    )
+                else:
+                    await asyncio.sleep(2 * attempt)
+    return ok
+
+
+async def daily_report() -> bool:
+    """Ежедневный отчёт по работе бота (Фаза 7): сигналы, алерты,
+    точность прогнозов, бумажный счёт."""
+    import reports
+    return await send_heartbeat(reports.daily_text())
 
 
 if __name__ == "__main__":

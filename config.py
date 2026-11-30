@@ -35,6 +35,8 @@ HTTP_RETRY_BACKOFF_SECONDS = _int("HTTP_RETRY_BACKOFF_SECONDS", 2)
 # --- Логирование ---
 # Путь к файлу лога. Если пусто - пишем только в консоль.
 LOG_FILE = os.getenv("LOG_FILE", "logs/futures-bot.log")
+# Час (по Москве) ежедневного отчёта по работе бота (Фаза 7).
+DAILY_REPORT_HOUR = _int("DAILY_REPORT_HOUR", 9)
 
 # Reddit по умолчанию выключен (self-service API сейчас недоступен, см. README).
 # Если у тебя когда-нибудь появится одобренный доступ - включи флагом в .env.
@@ -140,6 +142,36 @@ HISTORY_RETENTION_DAYS = _int("HISTORY_RETENTION_DAYS", 30)
 # --- Риск-менеджмент для команды /position (расчёт размера позиции) ---
 POSITION_DEFAULT_AMOUNT_USD = _float("POSITION_DEFAULT_AMOUNT_USD", 500)
 POSITION_DEFAULT_RISK_PCT = _float("POSITION_DEFAULT_RISK_PCT", 1.0)
+
+# --- Бумажный счёт (Фаза 2: paper trading) ---
+# Включает бумажный счёт в цикле сбора (открытие/закрытие позиций по алертам).
+PAPER_ENABLED = os.getenv("PAPER_ENABLED", "true").lower() == "true"
+# Виртуальный депозит: ровно тот бюджет, что у пользователя (~$10).
+# Никакой реальной торговли: счёт просто проверяет, заработала бы
+# стратегия на выставленных сигналах.
+PAPER_INITIAL_BALANCE_USD = _float("PAPER_INITIAL_BALANCE_USD", 10.0)
+# Доля депозита на одну позицию. С $10 и плечом 3 маржа 5% ($0.50) дала бы
+# номинал $1.50 - ниже минимального контракта $5, и ни одна сделка не
+# открылась. Рабочий дефолт: 20% ($2 маржи) -> номинал $6 (>= $5).
+PAPER_POSITION_FRACTION = _float("PAPER_POSITION_FRACTION", 0.2)
+# Плечо для бумажных сделок: номинал = маржа × leverage.
+PAPER_LEVERAGE = _float("PAPER_LEVERAGE", 3.0)
+# Стоп-лосс в % от входа (в минус).
+PAPER_STOP_PCT = _float("PAPER_STOP_PCT", 1.0)
+# Тейк-профит в % от входа (в плюс).
+PAPER_TAKE_PCT = _float("PAPER_TAKE_PCT", 2.0)
+# Комиссия тейкера, в % на каждую сторону.
+PAPER_FEE_RATE = _float("PAPER_FEE_RATE", 0.06)
+# Таймаут позиции: если ни стоп ни тейк не сработали - закрываем по рынку.
+PAPER_TIMEOUT_HOURS = _float("PAPER_TIMEOUT_HOURS", 24.0)
+# Окно свежести алерта для открытия позиции (минут): более старый сигнал уже
+# отыгран, входить по нему нечестно. Также используется как запас, если
+# свежая цена на вход ещё не пришла.
+PAPER_MAX_ALERT_AGE_MINUTES = _int("PAPER_MAX_ALERT_AGE_MINUTES", 20)
+# Минимальный номинал контракта на бирже (Bybit ~$5, MEXC ~$5).
+PAPER_MIN_NOTIONAL_USD = _float("PAPER_MIN_NOTIONAL_USD", 5.0)
+# Максимум одновременно открытых позиций.
+PAPER_MAX_OPEN_POSITIONS = _int("PAPER_MAX_OPEN_POSITIONS", 10)
 
 # --- Журнал сделок и статистика точности ---
 # id_start/-id_alert (см. bot.py) - в каком формате хранить ссылку на алерт
