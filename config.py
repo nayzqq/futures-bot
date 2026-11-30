@@ -22,11 +22,19 @@ REDDIT_CLIENT_ID = os.getenv("REDDIT_CLIENT_ID", "")
 REDDIT_CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET", "")
 REDDIT_USER_AGENT = os.getenv("REDDIT_USER_AGENT") or "futures-sentiment-bot"
 
-CRYPTOPANIC_API_KEY = os.getenv("CRYPTOPANIC_API_KEY", "")
-
 ALERT_WINDOW_MINUTES = _int("ALERT_WINDOW_MINUTES", 20)
 ALERT_COOLDOWN_MINUTES = _int("ALERT_COOLDOWN_MINUTES", 60)
 COLLECT_INTERVAL_SECONDS = _int("COLLECT_INTERVAL_SECONDS", 300)
+
+# --- Сетевые ретраи для коллекторов ---
+# Сколько раз повторять сетевой запрос и с какой паузой (сек), если биржа
+# или источник отдал ошибку/таймаут. Убирает шум в логах от разовых сбоев.
+HTTP_RETRIES = _int("HTTP_RETRIES", 3)
+HTTP_RETRY_BACKOFF_SECONDS = _int("HTTP_RETRY_BACKOFF_SECONDS", 2)
+
+# --- Логирование ---
+# Путь к файлу лога. Если пусто - пишем только в консоль.
+LOG_FILE = os.getenv("LOG_FILE", "logs/futures-bot.log")
 
 # Reddit по умолчанию выключен (self-service API сейчас недоступен, см. README).
 # Если у тебя когда-нибудь появится одобренный доступ - включи флагом в .env.
@@ -49,7 +57,22 @@ CATEGORY_THRESHOLDS = {
         "min_signals": _int("SOCIAL_MIN_SIGNALS", 5),
         "ratio": _float("SOCIAL_RATIO_THRESHOLD", 0.65),
     },
+    "liq": {
+        "min_signals": _int("LIQ_MIN_SIGNALS", 1),
+        "ratio": _float("LIQ_RATIO_THRESHOLD", 0.6),
+    },
 }
+
+# --- Сила сигнала (0-100) в тексте алерта ---
+# Вес каждой совпавшей категории и вклад объёма новостей в оценку.
+SIGNAL_STRENGTH_CATEGORY_WEIGHT = _float("SIGNAL_STRENGTH_CATEGORY_WEIGHT", 30.0)
+SIGNAL_STRENGTH_VOLUME_WEIGHT = _float("SIGNAL_STRENGTH_VOLUME_WEIGHT", 10.0)
+
+# --- Ликвидации (категория "liq") ---
+# Минимальный объём одной крупной ликвидации (USDT), чтобы считать её значимой
+LIQ_MIN_SIZE_USD = _float("LIQ_MIN_SIZE_USD", 100000)
+# Окно ликвидаций, которое тянем с биржи за раз (минут свежих)
+LIQ_FETCH_MINUTES = _int("LIQ_FETCH_MINUTES", 60)
 
 # --- Пороги для рыночных метрик (биржевые данные) ---
 # На сколько % должна измениться цена/OI внутри ALERT_WINDOW_MINUTES,
@@ -59,6 +82,30 @@ MARKET_OI_SPIKE_PCT = _float("MARKET_OI_SPIKE_PCT", 5.0)
 # Абсолютное значение funding rate (в %), которое уже считается экстремальным
 MARKET_FUNDING_EXTREME_PCT = _float("MARKET_FUNDING_EXTREME_PCT", 0.05)
 
+# --- Фильтры качества сигналов (Фаза 3) ---
+# Главный источник ложных алертов - "пустышки": монеты со смехотворным
+# объёмом, которые невозможно продать, или без открытого интереса.
+# Каждый фильтр можно отключить порогом 0 в .env (тогда он не режет).
+# Минимальный 24ч-объём сделок (USDT) по монете, чтобы сигнал не был шумом.
+QUALITY_MIN_VOLUME_USD = _float("QUALITY_MIN_VOLUME_USD", 500000)
+# Минимальный open interest в USD (у MEXC holdVol в контрактах * price).
+QUALITY_MIN_OI_USD = _float("QUALITY_MIN_OI_USD", 100000)
+# Порог спреда, выше которого сигнал помечается как низколиквидный (в %).
+QUALITY_MAX_SPREAD_PCT = _float("QUALITY_MAX_SPREAD_PCT", 0.5)
+# Возраст листинга в часах: монеты моложе считаются "свежими" и получают
+# предупреждение о низкой ликвидности/большом спреде в алерте.
+QUALITY_FRESH_LISTING_HOURS = _float("QUALITY_FRESH_LISTING_HOURS", 48)
+# Тренд-фильтр: если цена ушла против сигнала за последние N часов больше,
+# чем на этот %, сигнал помечается как "против тренда" (не отменяется).
+QUALITY_TREND_WINDOW_HOURS = _float("QUALITY_TREND_WINDOW_HOURS", 4)
+QUALITY_TREND_MAX_COUNTER_PCT = _float("QUALITY_TREND_MAX_COUNTER_PCT", 8.0)
+# Скачок-защита: если между моментом сигнала и моментом алерта цена уже ушла
+# больше, чем на этот % от price_at_signal, алерт помечается "опоздал".
+QUALITY_MAX_LAG_PCT = _float("QUALITY_MAX_LAG_PCT", 2.0)
+# Включает проверки качества (весь блок). Если False - всё пропускается,
+# история копится в alert_log как rejected/фильтры не применяются.
+QUALITY_ENABLED = os.getenv("QUALITY_ENABLED", "true").lower() == "true"
+
 DB_PATH = os.getenv("DB_PATH") or "futures_bot.db"
 
 # Источники новостей (RSS). Можно свободно добавлять/убирать.
@@ -66,7 +113,37 @@ RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "https://cointelegraph.com/rss",
     "https://decrypt.co/feed",
+    "https://cryptoslate.com/feed/",
+    "https://blockworks.co/feed",
+    "https://www.theblock.co/rss.xml",
 ]
+
+# Сколько монет (по капитализации) берём из CoinGecko. Больше монет - шире
+# покрытие новостей и больше шансов поймать движение, но ≠ больше алертов:
+# алерт всё равно требует подтверждения из другой категории.
+TOP_COINS_COUNT = _int("TOP_COINS_COUNT", 10)
+
+# Тикеры, которые не дают полезных фьючерсных сигналов и не имеют контрактов
+# USDT-perp на биржах: стейблкоины, обёрнутые токены, индексные. Их исключаем
+# из трекинга, чтобы не долбить биржи бесполезными запросами каждый цикл.
+EXCLUDE_TICKERS = {t.upper() for t in (
+    "USDT", "USDC", "DAI", "TUSD", "FDUSD", "BUSD", "USDE", "PYUSD",
+    "WBTC", "WETH", "STETH", "WSTETH", "SOLVBTC", "FIGR_HELOC", "FIGR",
+)}
+
+# --- Хранение истории для бэктеста ---
+# Сколько дней держать сигналы и снапшоты цен, чтобы backtest мог оценивать
+# прогнозы на горизонтах 15м/1ч/4ч/24ч. Агрессивная чистка уничтожает
+# историю, на которой строится измерение точности прогнозов.
+HISTORY_RETENTION_DAYS = _int("HISTORY_RETENTION_DAYS", 30)
+
+# --- Риск-менеджмент для команды /position (расчёт размера позиции) ---
+POSITION_DEFAULT_AMOUNT_USD = _float("POSITION_DEFAULT_AMOUNT_USD", 500)
+POSITION_DEFAULT_RISK_PCT = _float("POSITION_DEFAULT_RISK_PCT", 1.0)
+
+# --- Журнал сделок и статистика точности ---
+# id_start/-id_alert (см. bot.py) - в каком формате хранить ссылку на алерт
+TRADE_WINDOW_HOURS = _int("TRADE_WINDOW_HOURS", 168)  # 7 дней для /stats
 
 # Сабреддиты для мониторинга
 SUBREDDITS = ["CryptoCurrency", "CryptoMarkets", "Bitcoin", "ethtrader"]

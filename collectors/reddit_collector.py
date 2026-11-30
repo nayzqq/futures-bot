@@ -1,7 +1,11 @@
+import logging
+
 import config
 import db
 import sentiment
 from collectors import match_coins
+
+logger = logging.getLogger("futures-bot.collectors.reddit")
 
 _reddit = None
 
@@ -34,7 +38,7 @@ def collect(aliases: dict, limit_per_sub: int = 25):
 
     reddit = _get_client()
     if reddit is None:
-        print("[reddit] пропущено: не заданы REDDIT_CLIENT_ID/SECRET в .env")
+        logger.warning("пропущено: не заданы REDDIT_CLIENT_ID/SECRET в .env")
         return 0
 
     new_count = 0
@@ -53,7 +57,7 @@ def collect(aliases: dict, limit_per_sub: int = 25):
                     db.insert_signal(coin, "reddit", "social", direction, post.title, url)
                     new_count += 1
         except Exception as e:
-            print(f"[reddit] ошибка при чтении r/{sub_name}: {e}")
+            logger.warning("ошибка при чтении r/%s: %s", sub_name, type(e).__name__)
             continue
 
     return new_count

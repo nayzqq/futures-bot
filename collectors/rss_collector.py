@@ -1,9 +1,13 @@
+import logging
+
 import feedparser
 
 import config
 import db
 import sentiment
 from collectors import match_coins
+
+logger = logging.getLogger("futures-bot.collectors.rss")
 
 
 def collect(aliases: dict):
@@ -14,7 +18,7 @@ def collect(aliases: dict):
         try:
             parsed = feedparser.parse(feed_url)
         except Exception as e:
-            print(f"[rss] ошибка при парсинге {feed_url}: {e}")
+            logger.warning("ошибка при парсинге %s: %s", feed_url, e)
             continue
 
         for entry in parsed.entries:

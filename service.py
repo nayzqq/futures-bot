@@ -10,10 +10,11 @@ from dataclasses import dataclass, field
 
 import alert_engine
 import config
+import db
 import markets
 from collectors import (
-    cryptopanic_collector,
     feargreed_collector,
+    liq_collector,
     market_collector,
     reddit_collector,
     rss_collector,
@@ -43,16 +44,39 @@ def collect_signals(aliases: dict | None = None,
     if tracked is None:
         tracked = set(aliases.keys())
 
+    # Подписки на монеты вне топ-10: /sub должен реально добавлять монету
+    # в сбор, иначе алерты по ноунеймам (то, ради чего мы это делаем)
+    # никогда не сработают. Добавляем тикер в tracked и алиас в словарь.
+    subscribed = db.get_all_subscribed_coins()
+    if subscribed:
+        # алиас для подписанной монеты: её тикер в нижнем регистре (ищем по нему в тексте)
+        for coin in subscribed:
+            if coin not in aliases:
+                aliases[coin] = [coin.lower()]
+            tracked.add(coin)
+
+    # исключаем тикеры, у которых нет фьючерсного контракта (стейблкоины,
+    # обёрнутые токены и мусорные из топ-10) - иначе каждый цикл долбимся
+    # на биржи впустую и забиваем БД сигналами по "монетам" вроде USDT.
+    valid = {t for t in tracked if not _excluded(t)}
+    if valid != tracked:
+        logger.info("Исключено из трекинга (нет фьючерса/не монета): %s",
+                    sorted(tracked - valid))
+
     counts = {
-        "market": market_collector.collect(tracked),
+        "market": market_collector.collect(valid),
         "rss": rss_collector.collect(aliases),
-        "cryptopanic": cryptopanic_collector.collect(tracked),
         "reddit": reddit_collector.collect(aliases),
+        "liq": liq_collector.collect(valid),
     }
     feargreed_collector.fetch()
 
-    alerts = alert_engine.check_alerts(sorted(tracked))
+    alerts = alert_engine.check_alerts(sorted(valid))
     return CycleResult(counts=counts, alerts=alerts)
+
+
+def _excluded(ticker: str) -> bool:
+    return ticker.upper() in config.EXCLUDE_TICKERS
 
 
 def run_cycle(notifier=None) -> CycleResult:

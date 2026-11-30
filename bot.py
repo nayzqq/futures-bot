@@ -1,14 +1,18 @@
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
-from aiogram.filters import Command
-from aiogram.types import Message
 from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import config
 import db
+import markets
+from collectors import market_collector
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("futures-bot")
@@ -20,15 +24,273 @@ bot = Bot(
 dp = Dispatcher()
 
 
-@dp.message(Command("start"))
-async def cmd_start(message: Message):
-    await message.answer(
-        "Привет! Я слежу за крипто-фьючерсами (топ-10 по капитализации) "
-        "и присылаю алерт, когда по монете резко растёт число бычьих "
-        "или медвежьих сигналов из новостей/Reddit/CryptoPanic.\n\n"
+def _help_text() -> str:
+    return (
+        "Я слежу за крипто-фьючерсами и присылаю алерт, когда по монете резко "
+        "растёт число бычьих/медвежьих сигналов из рынка и новостей.\n\n"
         "Команды:\n"
-        "/status — сколько сигналов собрано по каждой монете за последние сутки"
+        "• <b>/coins</b> — какие монеты сейчас под колпаком\n"
+        "• <b>/sub BTC</b> — подписаться на алерты по конкретной монете\n"
+        "• <b>/unsub BTC</b> — отписаться\n"
+        "• <b>/top</b> — короткий рейтинг монет по силе сигнала за сутки\n"
+        "• <b>/coin BTC</b> — сводка по монете: сигналы, funding, OI, цена\n"
+        "• <b>/position BTC 10 500</b> — считать размер позиции: стоп (%), риск (%), бюджет ($)\n"
+        "• <b>/trades</b> — журнал твоих сделок, который ты ведёшь кнопками под алертом\n"
+        "• <b>/stats</b> — точность: сколько сделок закрыто и сколько из них в плюс\n"
+        "• <b>/status</b> — статистика сигналов за 24ч\n"
+        "• <b>/help</b> — это сообщение"
     )
+
+
+def _parse_alert_meta(text: str):
+    """Достаёт из текста алерта (coin, direction) для inline-кнопок журнала.
+    Первая строка вида «🚀 <b>BTC: ... РОСТ</b>». Направление определяем по
+    эмодзи: 🚀 = up, 🔻 = down."""
+    line = text.splitlines()[0] if text else ""
+    coin = None
+    if "<b>" in line and ":" in line:
+        coin = line.split("<b>", 1)[1].split(":", 1)[0].strip().upper()
+    direction = "up" if "🚀" in text else ("down" if "🔻" in text else None)
+    return coin, direction
+
+
+@dp.message(Command("start", "help"))
+async def cmd_start(message: Message):
+    await message.answer(_help_text())
+
+
+@dp.message(Command("coins"))
+async def cmd_coins(message: Message):
+    aliases = markets.get_top10_aliases(fallback=config.COIN_ALIASES)
+    subs = set(db.get_subscriptions(message.chat.id))
+    # подписки вне топ-10 (ноунеймы) показываем отдельным блоком
+    extra_subs = sorted(subs - set(aliases.keys()))
+
+    lines = [
+        "<b>Монеты под колпаком</b>",
+        f"Топ-{len(aliases)} по капитализации:",
+    ]
+    for ticker in sorted(aliases):
+        marker = "🔔" if ticker in subs else ""
+        lines.append(f"• {ticker} {marker}")
+
+    if extra_subs:
+        lines.append("")
+        lines.append("<b>Твои подписки вне топа:</b>")
+        for ticker in extra_subs:
+            lines.append(f"• {ticker} 🔔")
+
+    lines.append("\nПодписаться: <code>/sub BTC</code>")
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("sub"))
+async def cmd_sub(message: Message):
+    args = message.text.split()
+    if len(args) < 2:
+        await message.answer(
+            "Укажи монету, например <code>/sub BTC</code>.\n"
+            "Список доступных: <code>/coins</code>."
+        )
+        return
+    coin = args[1].upper()
+    db.subscribe(message.chat.id, coin)
+    await message.answer(f"🔔 Подписался на алерты по <b>{coin}</b>.")
+
+
+@dp.message(Command("unsub"))
+async def cmd_unsub(message: Message):
+    args = message.text.split()
+    if len(args) < 2:
+        await message.answer(
+            "Укажи монету, например <code>/unsub BTC</code>."
+        )
+        return
+    coin = args[1].upper()
+    ok = db.unsubscribe(message.chat.id, coin)
+    if ok:
+        await message.answer(f"Отписался от <b>{coin}</b>.")
+    else:
+        await message.answer(f"Ты и так не был подписан на <b>{coin}</b>.")
+
+
+@dp.message(Command("top"))
+async def cmd_top(message: Message):
+    coins = markets.get_top10_aliases(fallback=config.COIN_ALIASES)
+    lines = ["<b>Рейтинг силы сигнала за 24ч</b> (сигналы 🚀/🔻)"]
+    scored = []
+    for ticker in coins:
+        summary = db.signal_summary(ticker, 24 * 60)
+        if not summary:
+            continue
+        # сила = перекос в одну сторону, взвешенный объёмом голосов
+        net = summary["up"] - summary["down"]
+        strength = abs(net) + 0.01 * summary["total"]
+        scored.append((ticker, strength, summary))
+    scored.sort(key=lambda x: x[1], reverse=True)
+
+    if not scored:
+        lines.append("Пока нет данных — сборщик ещё копит историю.")
+    else:
+        for i, (ticker, strength, summary) in enumerate(scored[:10], 1):
+            lines.append(
+                f"{i}. <b>{ticker}</b> 🚀{summary['up']} / 🔻{summary['down']}"
+            )
+    await message.answer("\n".join(lines))
+    logger.info("Метрики для /top по API не тянуты — только текст сообщили.")
+
+
+@dp.message(Command("coin"))
+async def cmd_coin(message: Message):
+    args = message.text.split()
+    if len(args) < 2:
+        await message.answer("Укажи монету, например <code>/coin BTC</code>.")
+        return
+    coin = args[1].upper()
+
+    live = market_collector.get_metrics_sync(coin)
+    summary = db.signal_summary(coin, 24 * 60)
+
+    lines = [f"<b>{coin}</b>"]
+    if live is not None:
+        lines.append(
+            f"Цена: <b>{live['price']:,.2f}$</b>\n"
+            f"Funding rate: {live['funding_rate']:+.3f}%\n"
+            f"Open Interest: {live['open_interest']:,.0f}$"
+        )
+    else:
+        lines.append("Цена: н/д (биржа недоступна)")
+
+    if summary:
+        lines.append(
+            f"Сигналы за 24ч: всего {summary['total']} "
+            f"(🚀{summary['up']} / 🔻{summary['down']} / ⏸{summary['neutral']})"
+        )
+    else:
+        lines.append("Сигналы за 24ч: пока нет")
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("position"))
+async def cmd_position(message: Message):
+    """Расчёт размера позиции по риску: /position BTC [стоп% ] [бюджет$]
+    Пример: /position BTC 3 500  ->  стоп-лосс 3% ниже входа на 500$.
+    Показывает, на сколько денег рисковать и какой это объём позиции
+    при заданном риске на сделку."""
+    args = message.text.split()
+    if len(args) < 2:
+        await message.answer(
+            "Формат: <code>/position BTC [стоп-лосс %] [бюджет $]</code>\n"
+            "Например: <code>/position BTC 3 500</code> — вход в шорт/лонг "
+            "с риском 3% цены на бюджет 500$."
+        )
+        return
+    coin = args[1].upper()
+
+    try:
+        stop_pct = float(args[2]) if len(args) > 2 else config.POSITION_DEFAULT_RISK_PCT
+    except ValueError:
+        await message.answer("Стоп-лосс должен быть числом в %.")
+        return
+    try:
+        budget = float(args[3]) if len(args) > 3 else config.POSITION_DEFAULT_AMOUNT_USD
+    except ValueError:
+        await message.answer("Бюджет должен быть числом в $.")
+        return
+
+    if stop_pct <= 0 or budget <= 0:
+        await message.answer("Стоп-лосс и бюджет должны быть больше нуля.")
+        return
+
+    risk_amount = budget * stop_pct / 100.0
+
+    await message.answer(
+        f"<b>Расчёт позиции ({coin})</b>\n"
+        f"Бюджет: {budget:.0f}$\n"
+        f"Стоп-лосс: {stop_pct:.1f}% (вниз от входа)\n\n"
+        f"Ты рискуешь максимум: <b>{risk_amount:.2f}$</b>\n"
+        f"При риске 1% на сделку от депо это требует депозита ≈ "
+        f"<b>{risk_amount / 0.01:.0f}$</b>\n\n"
+        f"⚠️ Это оценка риска и размера позиции, а не торговая рекомендация."
+    )
+
+
+@dp.message(Command("trades"))
+async def cmd_trades(message: Message):
+    rows = db.get_recent_trades(message.chat.id, config.TRADE_WINDOW_HOURS)
+    if not rows:
+        await message.answer(
+            "Журнал сделок пуст. Жми «Открыл»/«Слил» под алертами, и здесь "
+            "будет твоя история."
+        )
+        return
+
+    lines = [f"<b>Журнал сделок ({len(rows)} за последние "
+             f"{config.TRADE_WINDOW_HOURS // 24} дн.)</b>"]
+    for r in rows[:20]:
+        side = "🚀 Открыл" if r["side"] == "entry" else "🔻 Слил"
+        price = f" @ {r['price']:,.0f}$" if r["price"] else ""
+        when = r["created_at"][:16].replace("T", " ")
+        lines.append(f"{side} <b>{r['coin']}</b>{price}  · {when}")
+    if len(rows) > 20:
+        lines.append(f"\n…ещё {len(rows) - 20}. Детально - руками через кнопки.")
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    summary = db.get_trades_summary(message.chat.id, config.TRADE_WINDOW_HOURS)
+    trades = summary["trades"]
+    if not trades:
+        await message.answer(
+            "Пока нет сделок. Нажимай «Открыл»/«Слил» под алертами — и здесь \
+            появится точность твоих решений."
+        )
+        return
+
+    # пары entry->exit по каждой монете: для каждой закрытой пары проверяем,
+    # в пользу сигнала ли направление (простая оценка, без цен)
+    # Здесь мы не имеем точных цен входа/выхода, поэтому считаем "в плюс"
+    # условно: если было "Открыл" и затем "Слил" - сделка закрыта; точный PnL
+    # считаем, когда у пары есть цены.
+    closed_pairs = summary["closed_pairs"]
+
+    lines = [
+        f"<b>Статистика за {config.TRADE_WINDOW_HOURS // 24} дн.</b>",
+        f"Сделок в журнале: {summary['total']}",
+        f"Открыто: {summary['entries']}   Закрыто: {summary['exits']}",
+        f"Закрытых пар (вход+выход): {closed_pairs}",
+        "",
+        "Точная прибыль считается, когда у сделки есть цена входа и выхода. "
+        "Сейчас мы пишем цену на момент нажатия кнопки.",
+    ]
+
+    # Простейший расчёт PnL по закрытым парам одной монеты с ценами
+    won = lost = 0
+    by_coin = {}
+    for r in trades:
+        by_coin.setdefault(r["coin"], []).append(r)
+    pairs_pnl = []
+    for coin, rows in by_coin.items():
+        entries = [r for r in rows if r["side"] == "entry" and r["price"]]
+        exits = [r for r in rows if r["side"] == "exit" and r["price"]]
+        for e, x in zip(entries, exits):
+            # цена выросла -> движение вверх; если алерт был up, это в плюс
+            move_up = x["price"] >= e["price"]
+            alert_up = e["alert_direction"] == "up"
+            if move_up == alert_up:
+                won += 1
+            else:
+                lost += 1
+
+    if won or lost:
+        acc = won / (won + lost) * 100
+        lines += [
+            "",
+            f"Совпало с алертом: <b>{won} / {won + lost}</b> ({acc:.0f}%)",
+            "Это сколько раз движение пошло в сторону сигнала после «Открыл».",
+        ]
+    await message.answer("\n".join(lines))
 
 
 @dp.message(Command("status"))
@@ -49,10 +311,79 @@ async def cmd_status(message: Message):
 
 
 async def send_alert(text: str):
-    if not config.TELEGRAM_CHAT_ID:
-        logger.warning("TELEGRAM_CHAT_ID не задан — алерт не отправлен: %s", text)
+    """Шлёт алерт всем, кто подписался на эту монету, плюс в дефолтный
+    chat (TELEGRAM_CHAT_ID), если он задан и не дублируется. Под алертом
+    - кнопки «Открыл» / «Слил», чтобы вести журнал сделок."""
+    coin, _ = _parse_alert_meta(text)
+    targets = {chat for chat, _ in db.get_all_subscribed_chats()}
+    if config.TELEGRAM_CHAT_ID:
+        default = int(config.TELEGRAM_CHAT_ID)
+        targets.add(default)
+
+    kb = None
+    if coin:
+        # callback_data содержит side и монету, чтобы /stats мог сопоставить
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🚀 Открыл", callback_data=f"entry:{coin}"),
+                InlineKeyboardButton(text="🔻 Слил", callback_data=f"exit:{coin}"),
+            ],
+        ])
+
+    for chat_id in targets:
+        for attempt in range(1, 4):
+            try:
+                await bot.send_message(
+                    chat_id=chat_id, text=text, reply_markup=kb,
+                    disable_web_page_preview=True,
+                )
+                break
+            except Exception as e:  # noqa: BLE001
+                if attempt == 3:
+                    logger.error(
+                        "Не удалось отправить алерт в %s после попыток: %s",
+                        chat_id, type(e).__name__,
+                    )
+                else:
+                    await asyncio.sleep(2 * attempt)
+
+
+@dp.callback_query()
+async def on_trade_callback(callback: CallbackQuery):
+    """Нажал кнопку «Открыл»/«Слил» под алертом -> пишем в журнал сделок."""
+    data = callback.data or ""
+    if not data.startswith(("entry:", "exit:")):
+        await callback.answer()
         return
-    await bot.send_message(chat_id=config.TELEGRAM_CHAT_ID, text=text)
+    side, coin = data.split(":", 1)
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+
+    # направление алерта берём из текста того сообщения, под которым кнопка
+    text = callback.message.text if callback.message else ""
+    direction = _parse_alert_meta(text)[1] or "up"
+
+    price = None
+    try:
+        metrics = market_collector.get_metrics_sync(coin)
+        if metrics:
+            price = metrics["price"]
+    except Exception:  # noqa: BLE001 - цена не обязательна
+        pass
+
+    db.log_trade(
+        chat_id=chat_id, coin=coin, alert_direction=direction,
+        side="entry" if side == "entry" else "exit", price=price,
+        alert_id=None,
+    )
+
+    label = "Открыл" if side == "entry" else "Слил"
+    await callback.answer(f"{label} по {coin} записано в журнал", show_alert=False)
+    # обновляем текст, чтобы не нажимали дважды
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 async def start_polling():

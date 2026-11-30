@@ -8,17 +8,21 @@ import os
 import time
 import requests
 
+import config
+
 CACHE_FILE = "top10_cache.json"
 CACHE_TTL_SECONDS = 24 * 60 * 60
 
 COINGECKO_URL = (
     "https://api.coingecko.com/api/v3/coins/markets"
-    "?vs_currency=usd&order=market_cap_desc&per_page=10&page=1"
+    "?vs_currency=usd&order=market_cap_desc&per_page={count}&page=1"
 )
 
 
 def _fetch_from_api() -> dict:
-    resp = requests.get(COINGECKO_URL, timeout=15)
+    resp = requests.get(
+        COINGECKO_URL.format(count=config.TOP_COINS_COUNT), timeout=15
+    )
     resp.raise_for_status()
     data = resp.json()
     aliases = {}
