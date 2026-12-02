@@ -10,7 +10,6 @@ dailymaintenance в run_once.py / cron в main.py).
 import html
 from datetime import datetime, timedelta, timezone
 
-import config
 import db
 import paper
 

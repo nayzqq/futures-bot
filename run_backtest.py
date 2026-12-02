@@ -2,11 +2,14 @@
 
 import argparse
 import json
+import sys
 
 import backtest
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Оценка сохранённых прогнозов без биржевых API")
     parser.add_argument("--days", type=float, default=30, help="Длина окна в днях (по умолчанию 30)")
     parser.add_argument("--horizon", choices=[*backtest.HORIZONS, "all"], default="all")

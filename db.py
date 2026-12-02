@@ -157,6 +157,20 @@ CREATE TABLE IF NOT EXISTS paper_equity (
     equity REAL NOT NULL,
     event TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS position_calcs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    coin TEXT NOT NULL,
+    side TEXT NOT NULL,
+    budget_usd REAL NOT NULL,
+    leverage REAL NOT NULL,
+    notional_usd REAL NOT NULL,
+    stop_pct REAL NOT NULL,
+    take_pct REAL NOT NULL,
+    risk_usd REAL NOT NULL,
+    fees_usd REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS operational_state (
     key TEXT PRIMARY KEY,
@@ -448,7 +462,7 @@ def get_known_listings(exchange: str) -> set:
     return {r["symbol"] for r in rows}
 
 
-def record_listings(exchange: str, symbols: set, *, is_new=None):
+def record_listings(exchange: str, symbols: set, *, is_new=None, metadata=None):
     """Добавляет новые символы как листинги (уже известные игнорируются).
     Возвращает число впервые увиденных."""
     known = get_known_listings(exchange)
@@ -457,8 +471,10 @@ def record_listings(exchange: str, symbols: set, *, is_new=None):
         return 0
     with get_conn() as conn:
         conn.executemany(
-            "INSERT OR IGNORE INTO listings (exchange, symbol, first_seen_at, is_new) VALUES (?, ?, ?, ?)",
-            [(exchange, s, utcnow().isoformat(), int(bool(known) if is_new is None else is_new)) for s in new],
+            "INSERT OR IGNORE INTO listings (exchange, symbol, first_seen_at, is_new, price_at_listing, volume_at_listing) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(exchange, s, utcnow().isoformat(), int(bool(known) if is_new is None else is_new),
+              (metadata or {}).get(s, {}).get("price"), (metadata or {}).get(s, {}).get("volume")) for s in new],
         )
     return len(new)
 
@@ -553,6 +569,26 @@ def get_known_exchanges(coin, at=None):
             (coin.upper(), as_utc(at or utcnow()).isoformat()),
         ).fetchall()
     return [r["exchange"] for r in rows]
+
+
+def get_recent_listing_symbols(hours=48, at=None):
+    since = (as_utc(at or utcnow()) - timedelta(hours=hours)).isoformat()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT symbol FROM listings WHERE first_seen_at >= ? AND is_new=1",
+            (since,),
+        ).fetchall()
+    return {row["symbol"] for row in rows}
+
+
+def get_recent_listings(days=7, at=None):
+    since = (as_utc(at or utcnow()) - timedelta(days=days)).isoformat()
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT symbol, exchange, first_seen_at, price_at_listing, volume_at_listing "
+            "FROM listings WHERE first_seen_at >= ? ORDER BY first_seen_at DESC",
+            (since,),
+        ).fetchall()
 
 
 def get_alert_log(hours=168, include_rejected=False):

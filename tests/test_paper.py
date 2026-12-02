@@ -1,6 +1,6 @@
 """Тесты бумажного счёта (Фаза 2): открытие позиций по алертам,
 закрытие по стопу/тейку/таймауту/вручную, лимиты и решения."""
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 

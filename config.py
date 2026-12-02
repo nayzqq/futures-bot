@@ -17,6 +17,9 @@ def _float(name: str, default: float) -> float:
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# Optional local HTTP/SOCKS5 proxy for Telegram Bot API only.  Market/news
+# collectors continue to use the normal network path.
+TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "").strip()
 
 REDDIT_CLIENT_ID = os.getenv("REDDIT_CLIENT_ID", "")
 REDDIT_CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET", "")
@@ -104,6 +107,8 @@ QUALITY_TREND_MAX_COUNTER_PCT = _float("QUALITY_TREND_MAX_COUNTER_PCT", 8.0)
 # Скачок-защита: если между моментом сигнала и моментом алерта цена уже ушла
 # больше, чем на этот % от price_at_signal, алерт помечается "опоздал".
 QUALITY_MAX_LAG_PCT = _float("QUALITY_MAX_LAG_PCT", 2.0)
+QUALITY_LOW_VOLUME_USD = _float("QUALITY_LOW_VOLUME_USD", 2_000_000)
+QUALITY_UNKNOWN_POLICY = os.getenv("QUALITY_UNKNOWN_POLICY", "warn")
 # Включает проверки качества (весь блок). Если False - всё пропускается,
 # история копится в alert_log как rejected/фильтры не применяются.
 QUALITY_ENABLED = os.getenv("QUALITY_ENABLED", "true").lower() == "true"
@@ -137,11 +142,14 @@ EXCLUDE_TICKERS = {t.upper() for t in (
 # Сколько дней держать сигналы и снапшоты цен, чтобы backtest мог оценивать
 # прогнозы на горизонтах 15м/1ч/4ч/24ч. Агрессивная чистка уничтожает
 # историю, на которой строится измерение точности прогнозов.
-HISTORY_RETENTION_DAYS = _int("HISTORY_RETENTION_DAYS", 30)
+HISTORY_RETENTION_DAYS = _int("HISTORY_RETENTION_DAYS", 90)
 
 # --- Риск-менеджмент для команды /position (расчёт размера позиции) ---
 POSITION_DEFAULT_AMOUNT_USD = _float("POSITION_DEFAULT_AMOUNT_USD", 500)
 POSITION_DEFAULT_RISK_PCT = _float("POSITION_DEFAULT_RISK_PCT", 1.0)
+POSITION_STOP_PCT = _float("POSITION_STOP_PCT", 1.5)
+POSITION_TAKE_PCT = _float("POSITION_TAKE_PCT", 4.5)
+POSITION_MIN_NOTIONAL_USD = _float("POSITION_MIN_NOTIONAL_USD", 5.0)
 
 # --- Бумажный счёт (Фаза 2: paper trading) ---
 # Включает бумажный счёт в цикле сбора (открытие/закрытие позиций по алертам).
@@ -155,7 +163,7 @@ PAPER_INITIAL_BALANCE_USD = _float("PAPER_INITIAL_BALANCE_USD", 10.0)
 # открылась. Рабочий дефолт: 20% ($2 маржи) -> номинал $6 (>= $5).
 PAPER_POSITION_FRACTION = _float("PAPER_POSITION_FRACTION", 0.2)
 # Плечо для бумажных сделок: номинал = маржа × leverage.
-PAPER_LEVERAGE = _float("PAPER_LEVERAGE", 3.0)
+PAPER_LEVERAGE = min(_float("PAPER_LEVERAGE", 3.0), 5.0)
 # Стоп-лосс в % от входа (в минус).
 PAPER_STOP_PCT = _float("PAPER_STOP_PCT", 1.0)
 # Тейк-профит в % от входа (в плюс).
@@ -176,6 +184,14 @@ PAPER_MAX_OPEN_POSITIONS = _int("PAPER_MAX_OPEN_POSITIONS", 10)
 # --- Журнал сделок и статистика точности ---
 # id_start/-id_alert (см. bot.py) - в каком формате хранить ссылку на алерт
 TRADE_WINDOW_HOURS = _int("TRADE_WINDOW_HOURS", 168)  # 7 дней для /stats
+
+# --- Инфраструктура ---
+DAILY_REPORT_HOUR = _int("DAILY_REPORT_HOUR", 9)
+HEARTBEAT_FAILURE_CYCLES = _int("HEARTBEAT_FAILURE_CYCLES", 3)
+HEALTHCHECK_MAX_AGE_SECONDS = _int("HEALTHCHECK_MAX_AGE_SECONDS", max(900, COLLECT_INTERVAL_SECONDS * 3))
+BACKUP_DIR = os.getenv("BACKUP_DIR", "")
+BACKUP_RETENTION = _int("BACKUP_RETENTION", 14)
+ENABLE_LEGACY_OKX_LIQ = os.getenv("ENABLE_LEGACY_OKX_LIQ", "false").lower() == "true"
 
 # Сабреддиты для мониторинга
 SUBREDDITS = ["CryptoCurrency", "CryptoMarkets", "Bitcoin", "ethtrader"]

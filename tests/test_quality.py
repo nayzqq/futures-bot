@@ -1,5 +1,4 @@
 import alert_engine
-import db
 import config
 
 
@@ -67,7 +66,6 @@ def test_quality_flags_fresh_listing_and_trend(temp_db, monkeypatch):
     _low_thresholds(monkeypatch)
     # листинг час назад
     from datetime import datetime, timedelta, timezone
-    import json
     with temp_db.get_conn() as conn:
         conn.execute(
             "INSERT INTO listings (exchange, symbol, first_seen_at) VALUES (?, ?, ?)",

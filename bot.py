@@ -1,13 +1,12 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
-from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import config
 import db
@@ -19,11 +18,48 @@ from collectors import market_collector
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("futures-bot")
 
+telegram_session = AiohttpSession(proxy=config.TELEGRAM_PROXY or None)
 bot = Bot(
     token=config.TELEGRAM_BOT_TOKEN,
+    session=telegram_session,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML),
 )
 dp = Dispatcher()
+
+# Telegram rejects messages longer than 4096 characters.  Keep a little
+# headroom for entity parsing and split long reports at line boundaries.
+TELEGRAM_MESSAGE_LIMIT = 3900
+
+
+def _split_message(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
+    """Split a report into Telegram-sized chunks without dropping any text."""
+    if len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in text.splitlines():
+        # A single oversized line is rare, but split it safely as a fallback.
+        while len(line) > limit:
+            if current:
+                chunks.append("\n".join(current))
+                current = []
+                current_len = 0
+            chunks.append(line[:limit])
+            line = line[limit:]
+
+        extra = len(line) + (1 if current else 0)
+        if current and current_len + extra > limit:
+            chunks.append("\n".join(current))
+            current = []
+            current_len = 0
+        current.append(line)
+        current_len += len(line) + (1 if len(current) > 1 else 0)
+
+    if current:
+        chunks.append("\n".join(current))
+    return chunks or [""]
 
 
 def _help_text() -> str:
@@ -36,7 +72,8 @@ def _help_text() -> str:
         "• <b>/unsub BTC</b> — отписаться\n"
         "• <b>/top</b> — короткий рейтинг монет по силе сигнала за сутки\n"
         "• <b>/coin BTC</b> — сводка по монете: сигналы, funding, OI, цена\n"
-        "• <b>/position BTC 10 500</b> — считать размер позиции: стоп (%), риск (%), бюджет ($)\n"
+        "• <b>/position BTC LONG 5 3</b> — размер позиции, стоп, плечо и комиссии\n"
+        "• <b>/new</b> — свежие листинги фьючерсов за 7 дней\n"
         "• <b>/trades</b> — журнал твоих сделок, который ты ведёшь кнопками под алертом\n"
         "• <b>/stats</b> — точность: сколько сделок закрыто и сколько из них в плюс\n"
         "• <b>/backtest</b> — точность прогнозов на истории (Фаза 1)\n"
@@ -86,7 +123,8 @@ async def cmd_coins(message: Message):
             lines.append(f"• {ticker} 🔔")
 
     lines.append("\nПодписаться: <code>/sub BTC</code>")
-    await message.answer("\n".join(lines))
+    for chunk in _split_message("\n".join(lines)):
+        await message.answer(chunk)
 
 
 @dp.message(Command("sub"))
@@ -141,7 +179,8 @@ async def cmd_top(message: Message):
             lines.append(
                 f"{i}. <b>{ticker}</b> 🚀{summary['up']} / 🔻{summary['down']}"
             )
-    await message.answer("\n".join(lines))
+    for chunk in _split_message("\n".join(lines)):
+        await message.answer(chunk)
     logger.info("Метрики для /top по API не тянуты — только текст сообщили.")
 
 
@@ -192,30 +231,65 @@ async def cmd_position(message: Message):
         return
     coin = args[1].upper()
 
-    try:
-        stop_pct = float(args[2]) if len(args) > 2 else config.POSITION_DEFAULT_RISK_PCT
-    except ValueError:
-        await message.answer("Стоп-лосс должен быть числом в %.")
-        return
-    try:
-        budget = float(args[3]) if len(args) > 3 else config.POSITION_DEFAULT_AMOUNT_USD
-    except ValueError:
-        await message.answer("Бюджет должен быть числом в $.")
-        return
-
-    if stop_pct <= 0 or budget <= 0:
+    side = "LONG"
+    leverage = 1.0
+    # New form: /position BTC LONG 5 3. Keep the old /position BTC 3 500 form.
+    if len(args) >= 3 and args[2].upper() in {"LONG", "SHORT"}:
+        side = args[2].upper()
+        try:
+            budget = float(args[3]) if len(args) > 3 else 5.0
+            leverage = float(args[4]) if len(args) > 4 else 3.0
+        except ValueError:
+            await message.answer("Бюджет и плечо должны быть числами.")
+            return
+        stop_pct = float(getattr(config, "POSITION_STOP_PCT", 1.5))
+        take_pct = float(getattr(config, "POSITION_TAKE_PCT", 4.5))
+    else:
+        try:
+            stop_pct = float(args[2]) if len(args) > 2 else config.POSITION_DEFAULT_RISK_PCT
+        except ValueError:
+            await message.answer("Стоп-лосс должен быть числом в %.")
+            return
+        try:
+            budget = float(args[3]) if len(args) > 3 else config.POSITION_DEFAULT_AMOUNT_USD
+        except ValueError:
+            await message.answer("Бюджет должен быть числом в $.")
+            return
+        take_pct = stop_pct * 2
+    if stop_pct <= 0 or budget <= 0 or leverage < 1 or leverage > 5:
         await message.answer("Стоп-лосс и бюджет должны быть больше нуля.")
         return
-
-    risk_amount = budget * stop_pct / 100.0
+    notional = budget * leverage
+    min_notional = float(getattr(config, "POSITION_MIN_NOTIONAL_USD", 5.0))
+    if notional < min_notional:
+        await message.answer(f"Нельзя войти: номинал {notional:.2f}$ ниже минималки {min_notional:.2f}$. Увеличь бюджет или плечо.")
+        return
+    risk_amount = notional * stop_pct / 100.0
+    fees = notional * (config.PAPER_FEE_RATE / 100.0) * 2
+    expected = None
+    try:
+        report = backtest.analyze(days=30, horizon="1h", source="alerts")
+        expected = report.get("expected_net_return_pct")
+    except Exception:
+        pass
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO position_calcs(chat_id,coin,side,budget_usd,leverage,notional_usd,stop_pct,take_pct,risk_usd,fees_usd,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (message.chat.id, coin, side, budget, leverage, notional, stop_pct, take_pct, risk_amount, fees, db.utcnow().isoformat()),
+        )
 
     await message.answer(
         f"<b>Расчёт позиции ({coin})</b>\n"
-        f"Бюджет: {budget:.0f}$\n"
-        f"Стоп-лосс: {stop_pct:.1f}% (вниз от входа)\n\n"
-        f"Ты рискуешь максимум: <b>{risk_amount:.2f}$</b>\n"
-        f"При риске 1% на сделку от депо это требует депозита ≈ "
-        f"<b>{risk_amount / 0.01:.0f}$</b>\n\n"
+        f"Направление: {side}, маржа: {budget:.2f}$, плечо: ×{leverage:g}\n"
+        f"Номинал: <b>{notional:.2f}$</b>\n"
+        f"Стоп: −{stop_pct:.1f}% ({risk_amount:.3f}$), тейк: +{take_pct:.1f}%\n"
+        f"Комиссия туда-обратно: {fees:.3f}$\n"
+        f"Ожидание по backtest 1ч: {expected:+.2f}%\n" if expected is not None else
+        f"Направление: {side}, маржа: {budget:.2f}$, плечо: ×{leverage:g}\n"
+        f"Номинал: <b>{notional:.2f}$</b>\n"
+        f"Стоп: −{stop_pct:.1f}% ({risk_amount:.3f}$), тейк: +{take_pct:.1f}%\n"
+        f"Комиссия туда-обратно: {fees:.3f}$\n"
+        f"Ожидание по backtest 1ч: данных нет\n"
         f"⚠️ Это оценка риска и размера позиции, а не торговая рекомендация."
     )
 
@@ -275,7 +349,6 @@ async def cmd_stats(message: Message):
     by_coin = {}
     for r in trades:
         by_coin.setdefault(r["coin"], []).append(r)
-    pairs_pnl = []
     for coin, rows in by_coin.items():
         entries = [r for r in rows if r["side"] == "entry" and r["price"]]
         exits = [r for r in rows if r["side"] == "exit" and r["price"]]
@@ -347,6 +420,32 @@ async def cmd_status(message: Message):
         down = sum(1 for r in rows if r["direction"] == "down")
         lines.append(f"<b>{coin}</b>: {len(rows)} сигналов (🚀{up} / 🔻{down}) за 24ч")
 
+    for chunk in _split_message("\n".join(lines)):
+        await message.answer(chunk)
+
+
+@dp.message(Command("new"))
+async def cmd_new(message: Message):
+    """Свежие фьючерсные листинги с публичных Gate/Bitget/MEXC данных."""
+    args = message.text.split()
+    try:
+        days = max(1, min(30, int(args[1]))) if len(args) > 1 else 7
+    except ValueError:
+        days = 7
+    rows = db.get_recent_listings(days)
+    if not rows:
+        await message.answer(f"За последние {days} дн. новых листингов в базе нет.")
+        return
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["symbol"], []).append(row)
+    lines = [f"<b>Свежие листинги за {days} дн.</b>"]
+    for coin, items in list(grouped.items())[:30]:
+        exchanges = "+".join(sorted({r["exchange"] for r in items}))
+        row = items[0]
+        price = f" · ${float(row['price_at_listing']):.6g}" if row["price_at_listing"] else ""
+        volume = f" · объём ${float(row['volume_at_listing']):,.0f}" if row["volume_at_listing"] else ""
+        lines.append(f"• <b>{coin}</b> · {exchanges}{price}{volume} · {row['first_seen_at'][:16].replace('T', ' ')} UTC")
     await message.answer("\n".join(lines))
 
 
@@ -429,7 +528,8 @@ async def send_alert(text: str):
     chat (TELEGRAM_CHAT_ID), если он задан и не дублируется. Под алертом
     - кнопки «Открыл» / «Слил», чтобы вести журнал сделок."""
     coin, _ = _parse_alert_meta(text)
-    targets = {chat for chat, _ in db.get_all_subscribed_chats()}
+    alert = db.get_alert_by_message(text)
+    targets = {chat for chat, _ in db.get_all_subscribed_chats(coin)} if coin else set()
     if config.TELEGRAM_CHAT_ID:
         default = int(config.TELEGRAM_CHAT_ID)
         targets.add(default)
@@ -444,13 +544,17 @@ async def send_alert(text: str):
             ],
         ])
 
+    delivered = 0
+    failed = 0
     for chat_id in targets:
+        sent = False
         for attempt in range(1, 4):
             try:
                 await bot.send_message(
                     chat_id=chat_id, text=text, reply_markup=kb,
                     disable_web_page_preview=True,
                 )
+                sent = True
                 break
             except Exception as e:  # noqa: BLE001
                 if attempt == 3:
@@ -460,6 +564,12 @@ async def send_alert(text: str):
                     )
                 else:
                     await asyncio.sleep(2 * attempt)
+        if sent:
+            delivered += 1
+        else:
+            failed += 1
+    if alert:
+        db.mark_alert_delivery(alert["id"], delivered > 0, delivered, failed)
 
 
 @dp.callback_query()

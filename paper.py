@@ -353,7 +353,7 @@ def format_account() -> str:
     change = account["initial_balance"] and (account["balance"] - account["initial_balance"]) / account["initial_balance"] * 100
 
     lines = [
-        f"<b>📒 Бумажный счёт</b> (никакой реальной торговли)",
+        "<b>📒 Бумажный счёт</b> (никакой реальной торговли)",
         f"Депозит: {account['initial_balance']:.2f}$ | Свободно: <b>{account['balance']:.2f}$</b> "
         f"({change:+.1f}%)",
         f"Открыто позиций: {len(trades)}/{config.PAPER_MAX_OPEN_POSITIONS}",

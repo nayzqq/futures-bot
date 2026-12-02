@@ -356,7 +356,7 @@ def _process_coin(coin: str) -> int:
             (metrics["open_interest"] - prev["open_interest"]) / prev["open_interest"] * 100
         )
 
-    funding_now = metrics["funding_rate"]
+    funding_now = metrics.get("funding_rate")
     funding_prev = prev["funding_rate"]
 
     def emit(direction, text, metric):

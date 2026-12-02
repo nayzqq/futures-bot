@@ -60,6 +60,15 @@ jobs:
       - name: Run bot (один цикл)
         run: python run_once.py
 
+      - name: Upload SQLite backup
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-${{ github.run_id }}
+          path: backups/futures_bot-*.db
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: Save state (база в ветку state)
         if: always()
         run: |

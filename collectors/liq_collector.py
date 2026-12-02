@@ -9,7 +9,6 @@
 Направление: крупная ликвидация шортов (short) обычно толкает цену вверх,
 лонгов - вниз. Считаем её направлением по типу ликвидированной позиции.
 """
-import time
 import logging
 
 from collectors import http
@@ -17,6 +16,7 @@ import config
 import db
 
 logger = logging.getLogger("futures-bot.collectors.liq")
+_warned_unavailable = False
 
 LIQ_URL = "https://www.okx.com/api/v5/public/liquidation-orders"
 REQUEST_TIMEOUT = 10
@@ -35,6 +35,12 @@ def _liq_direction(inst_type: str) -> str | None:
 def collect(tracked_tickers: set):
     """Тянет свежие ордера ликвидаций с OKX и сохраняет крупные (>= порога)
     как сигналы категории 'liq'. Возвращает число новых сигналов."""
+    global _warned_unavailable
+    if not config.ENABLE_LEGACY_OKX_LIQ:
+        if not _warned_unavailable:
+            logger.warning("OKX REST liquidation-orders endpoint is retired; liq collector disabled (REST-only policy)")
+            _warned_unavailable = True
+        return 0
     new_count = 0
     try:
         data = http.get(

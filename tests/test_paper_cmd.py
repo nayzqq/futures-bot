@@ -1,5 +1,4 @@
 """Тесты команд бумажного счёта: /paper и /paper close (Фаза 2)."""
-import pytest
 
 import config
 import paper

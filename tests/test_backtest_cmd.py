@@ -1,5 +1,4 @@
 """Тесты команды /backtest: отчёт о точности прогнозов (Фаза 1)."""
-import backtest
 import bot
 
 
