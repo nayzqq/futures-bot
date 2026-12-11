@@ -6,7 +6,14 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 
 import config
 import db
@@ -96,8 +103,18 @@ def _parse_alert_meta(text: str):
     return coin, direction
 
 
-@dp.message(Command("start", "help"))
+@dp.message(Command("start"))
 async def cmd_start(message: Message):
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="GO!!")]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+    await message.answer(_help_text(), reply_markup=keyboard)
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: Message):
     await message.answer(_help_text())
 
 
