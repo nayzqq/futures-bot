@@ -3,6 +3,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+DATA_DIR = os.getenv("DATA_DIR") or ("/data" if os.name == "posix" and os.path.isdir("/data") else "")
+
 
 def _int(name: str, default: int) -> int:
     # пустая строка (например, незаданная переменная в GitHub Actions) = "не задано"
@@ -37,7 +39,7 @@ HTTP_RETRY_BACKOFF_SECONDS = _int("HTTP_RETRY_BACKOFF_SECONDS", 2)
 
 # --- Логирование ---
 # Путь к файлу лога. Если пусто - пишем только в консоль.
-LOG_FILE = os.getenv("LOG_FILE", "logs/futures-bot.log")
+LOG_FILE = os.getenv("LOG_FILE", os.path.join(DATA_DIR, "logs/futures-bot.log"))
 # Час (по Москве) ежедневного отчёта по работе бота (Фаза 7).
 DAILY_REPORT_HOUR = _int("DAILY_REPORT_HOUR", 9)
 
@@ -113,7 +115,7 @@ QUALITY_UNKNOWN_POLICY = os.getenv("QUALITY_UNKNOWN_POLICY", "warn")
 # история копится в alert_log как rejected/фильтры не применяются.
 QUALITY_ENABLED = os.getenv("QUALITY_ENABLED", "true").lower() == "true"
 
-DB_PATH = os.getenv("DB_PATH") or "futures_bot.db"
+DB_PATH = os.getenv("DB_PATH") or os.path.join(DATA_DIR, "futures_bot.db")
 
 # Источники новостей (RSS). Можно свободно добавлять/убирать.
 RSS_FEEDS = [

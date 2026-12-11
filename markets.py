@@ -10,7 +10,7 @@ import requests
 
 import config
 
-CACHE_FILE = "top10_cache.json"
+CACHE_FILE = os.path.join(config.DATA_DIR, "top10_cache.json")
 CACHE_TTL_SECONDS = 24 * 60 * 60
 
 COINGECKO_URL = (
