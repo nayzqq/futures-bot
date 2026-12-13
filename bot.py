@@ -75,7 +75,7 @@ def _help_text() -> str:
         "Я слежу за крипто-фьючерсами и присылаю алерт, когда по монете резко "
         "растёт число бычьих/медвежьих сигналов из рынка и новостей.\n\n"
         "Команды:\n"
-        "• <b>GO!!</b> — сравнить рынок и получить осторожную оценку импульса\n"
+        "• <b>GO!!</b> — показать лучший доступный кандидат и оценку импульса\n"
         "• <b>/go</b> — то же самое, запустить скан рынка командой\n"
         "• <b>/coins</b> — какие монеты сейчас под колпаком\n"
         "• <b>/sub BTC</b> — подписаться на алерты по конкретной монете\n"
@@ -131,7 +131,26 @@ async def cmd_market_scan(message: Message):
     except Exception as exc:  # noqa: BLE001 - report the failed scan to the user
         logger.exception("Скан рынка не выполнен")
         text = f"Не удалось завершить скан рынка ({type(exc).__name__}). Попробуй позже."
-    await status.edit_text(text)
+        await status.edit_text(text)
+        return
+
+    candidates = report["candidates"]
+    image_url = candidates[0].get("image_url") if candidates else None
+    if image_url:
+        try:
+            await bot.send_photo(
+                chat_id=message.chat.id,
+                photo=image_url,
+                caption=text,
+                disable_notification=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - retain text-only fallback
+            logger.warning("Не удалось отправить логотип монеты: %s", type(exc).__name__)
+            await status.edit_text(text)
+        else:
+            await status.delete()
+    else:
+        await status.edit_text(text)
 
 
 @dp.message(Command("help"))

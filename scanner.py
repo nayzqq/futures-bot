@@ -13,7 +13,7 @@ WINDOWS = (
     (60, "1ч", 1.5, 0.40),
 )
 MAX_SCAN_COINS = 30
-MAX_RESULTS = 3
+MAX_RESULTS = 1
 
 
 def _clamp(value: float, low: float = -1.0, high: float = 1.0) -> float:
@@ -21,56 +21,61 @@ def _clamp(value: float, low: float = -1.0, high: float = 1.0) -> float:
 
 
 def analyze_candidate(coin: str, metrics, changes: dict, signals: list) -> dict | None:
-    """Score measured momentum; this is a ranking heuristic, not a probability."""
+    """Rank available market data even when it does not confirm a trade."""
     usable = []
     for minutes, label, threshold, weight in WINDOWS:
         change = changes.get(minutes)
         if change is not None:
             usable.append((minutes, label, _clamp(change / threshold), weight, change))
-    if len(usable) < 2:
-        return None
 
     positive = sum(1 for _, _, normalized, _, _ in usable if normalized >= 0.2)
     negative = sum(1 for _, _, normalized, _, _ in usable if normalized <= -0.2)
-    if positive >= 2 and positive > negative:
-        direction = "up"
-    elif negative >= 2 and negative > positive:
-        direction = "down"
-    else:
-        return None
-
-    selected = [item for item in usable if (item[2] > 0) == (direction == "up")]
     total_weight = sum(item[3] for item in usable)
-    momentum = sum(item[2] * item[3] for item in usable) / total_weight
+    momentum = (
+        sum(item[2] * item[3] for item in usable) / total_weight
+        if total_weight else 0.0
+    )
+    direction = "up" if momentum > 0 else ("down" if momentum < 0 else "neutral")
     score = int(round(abs(momentum) * 100))
-    if score < 25:
-        return None
-
-    strongest = max(selected, key=lambda item: abs(item[2]))
+    selected = [
+        item for item in usable
+        if direction != "neutral" and (item[2] > 0) == (direction == "up")
+    ]
+    strongest = max(selected, key=lambda item: abs(item[2])) if selected else None
     recent_up = sum(1 for row in signals if row["direction"] == "up")
     recent_down = sum(1 for row in signals if row["direction"] == "down")
 
     volume = metrics["volume_24h_usd"]
     oi_usd = metrics["open_interest_usd"]
-    if volume is not None and volume < config.QUALITY_MIN_VOLUME_USD:
-        return None
-    if oi_usd is not None and oi_usd < config.QUALITY_MIN_OI_USD:
-        return None
+    liquidity_ok = (
+        (volume is None or volume >= config.QUALITY_MIN_VOLUME_USD)
+        and (oi_usd is None or oi_usd >= config.QUALITY_MIN_OI_USD)
+        and (metrics["spread_pct"] is None
+             or metrics["spread_pct"] <= config.QUALITY_MAX_SPREAD_PCT)
+    )
+    confirmed = (
+        len(usable) >= 2
+        and score >= 25
+        and (positive >= 2 if direction == "up" else negative >= 2)
+        and liquidity_ok
+    )
 
     return {
         "coin": coin,
         "direction": direction,
         "score": score,
+        "confirmed": confirmed,
         "price": metrics["price"],
         "exchange": metrics["exchange"],
         "changes": {item[0]: item[4] for item in usable},
-        "horizon": strongest[1],
+        "horizon": strongest[1] if strongest else None,
         "volume": volume,
         "oi_usd": oi_usd,
         "spread_pct": metrics["spread_pct"],
         "funding_rate": metrics["funding_rate"],
         "signal_up": recent_up,
         "signal_down": recent_down,
+        "image_url": markets.get_coin_image_url(coin),
     }
 
 
@@ -113,7 +118,12 @@ def scan_market() -> dict:
         if candidate:
             candidates.append(candidate)
 
-    candidates.sort(key=lambda item: (item["score"], item["volume"] or 0), reverse=True)
+    candidates.sort(
+        key=lambda item: (
+            item["confirmed"], item["score"], item["volume"] or 0
+        ),
+        reverse=True,
+    )
     return {"scanned": len(coins), "candidates": candidates[:MAX_RESULTS]}
 
 
@@ -140,55 +150,73 @@ def format_report(report: dict) -> str:
     if not candidates:
         return (
             f"Сканировано монет: {report['scanned']}. "
-            "Подтверждённого импульса на нескольких интервалах нет; "
-            "свежих данных пока недостаточно или ликвидность слишком низкая. "
-            "Не входи только ради сигнала."
+            "Свежие цены получить не удалось, поэтому выбрать монету по данным "
+            "рынка нельзя. Проверь подключение бирж и повтори скан."
         )
 
+    candidate = candidates[0]
+    direction = candidate["direction"]
+    if direction == "up":
+        side = "LONG-перекос 🚀"
+    elif direction == "down":
+        side = "SHORT-перекос 🔻"
+    else:
+        side = "направление не определено"
+    heading = (
+        "Лучший кандидат" if candidate["confirmed"]
+        else "Слабый кандидат для наблюдения"
+    )
+    horizon = candidate["horizon"] or "данных мало"
     lines = [
-        f"<b>Скан рынка: {report['scanned']} монет</b>",
-        "Рейтинг по фактическому импульсу; горизонт — где движение сейчас "
-        "сильнее, а не прогноз времени до роста/падения.",
-        "",
+        f"<b>{heading}: {html.escape(candidate['coin'])}</b>",
+        f"Текущий перекос: <b>{side}</b> · балл импульса "
+        f"{candidate['score']}/100 (не вероятность)",
+        f"Сильнейший интервал наблюдения: {horizon}",
+        "Изменение: " + (" · ".join(
+            f"{label} {candidate['changes'][minutes]:+.2f}%"
+            for minutes, label, _, _ in WINDOWS
+            if minutes in candidate["changes"]
+        ) or "истории пока нет"),
+        f"Цена: <code>${candidate['price']:,.8g}</code> "
+        f"({html.escape(candidate['exchange'])})",
     ]
-    for index, candidate in enumerate(candidates, 1):
-        direction = candidate["direction"]
-        side = "LONG 🚀" if direction == "up" else "SHORT 🔻"
+    if candidate.get("image_url"):
+        lines.append("Фото ниже — логотип, не торговый сигнал.")
+    if direction != "neutral":
         stop, take = _price_levels(candidate)
         budget, risk, notional = _position_estimate()
-        margin = notional  # conservative 1x; leverage does not improve the signal
         lines.extend([
-            f"<b>{index}. {html.escape(candidate['coin'])} — {side}</b> · "
-            f"балл импульса {candidate['score']}/100 (не вероятность)",
-            "Изменение: " + " · ".join(
-                f"{label} {candidate['changes'][minutes]:+.2f}%"
-                for minutes, label, _, _ in WINDOWS
-                if minutes in candidate["changes"]
-            ),
-            f"Текущая цена: <code>${candidate['price']:,.8g}</code> "
-            f"({html.escape(candidate['exchange'])}); сильнейший интервал: {candidate['horizon']}",
             f"Условный стоп: <code>${stop:,.8g}</code> · тейк: <code>${take:,.8g}</code>",
-            f"Риск-бюджет: ${risk:.2f} ({config.POSITION_DEFAULT_RISK_PCT:g}% от "
-            f"${budget:.2f}); номинал около ${notional:.2f}, плечо 1× "
-            f"(маржа около ${margin:.2f})",
+            f"Учебный расчёт: риск-бюджет ${risk:.2f} "
+            f"({config.POSITION_DEFAULT_RISK_PCT:g}% от ${budget:.2f}); "
+            f"номинал около ${notional:.2f}, плечо 1× "
+            f"(маржа около ${notional:.2f}).",
         ])
-
-        warnings = []
-        if candidate["spread_pct"] is not None and candidate["spread_pct"] > config.QUALITY_MAX_SPREAD_PCT:
-            warnings.append(f"широкий спред {candidate['spread_pct']:.2f}%")
-        if candidate["funding_rate"] is not None and abs(candidate["funding_rate"]) >= config.MARKET_FUNDING_EXTREME_PCT:
-            warnings.append(f"экстремальный funding {candidate['funding_rate']:+.3f}%")
-        if candidate["signal_up"] + candidate["signal_down"]:
-            signal_side = "up" if candidate["signal_up"] > candidate["signal_down"] else "down"
-            if candidate["signal_up"] != candidate["signal_down"] and signal_side != direction:
-                warnings.append("сигналы за последний час против импульса")
-        if warnings:
-            lines.append("⚠️ " + "; ".join(warnings))
-        lines.append("")
-
+    warnings = []
+    if not candidate["confirmed"]:
+        warnings.append("импульс слабый или интервалы не подтверждают друг друга")
+    if candidate["volume"] is None:
+        warnings.append("24ч-объём н/д")
+    elif candidate["volume"] < config.QUALITY_MIN_VOLUME_USD:
+        warnings.append("объём ниже порога ликвидности")
+    if candidate["oi_usd"] is None:
+        warnings.append("open interest н/д")
+    elif candidate["oi_usd"] < config.QUALITY_MIN_OI_USD:
+        warnings.append("open interest ниже порога")
+    if (candidate["spread_pct"] is not None
+            and candidate["spread_pct"] > config.QUALITY_MAX_SPREAD_PCT):
+        warnings.append(f"широкий спред {candidate['spread_pct']:.2f}%")
+    if (candidate["funding_rate"] is not None
+            and abs(candidate["funding_rate"]) >= config.MARKET_FUNDING_EXTREME_PCT):
+        warnings.append(f"экстремальный funding {candidate['funding_rate']:+.3f}%")
+    if candidate["signal_up"] + candidate["signal_down"]:
+        signal_side = "up" if candidate["signal_up"] > candidate["signal_down"] else "down"
+        if candidate["signal_up"] != candidate["signal_down"] and signal_side != direction:
+            warnings.append("сигналы за последний час против импульса")
+    if warnings:
+        lines.append("⚠️ " + "; ".join(warnings))
     lines.append(
-        "Только аналитическая оценка: бот не выставляет ордера, прибыль не "
-        "гарантирована. Сначала проверь идею на бумажном счёте (/paper) и "
-        "учитывай комиссии, проскальзывание и риск ликвидации."
+        "Это лучший доступный кандидат, а не гарантия роста/падения. "
+        "Бот не выставляет ордера; проверь идею на бумажном счёте (/paper)."
     )
     return "\n".join(lines)
