@@ -20,6 +20,7 @@ import db
 import markets
 import backtest
 import paper
+import scanner
 from collectors import market_collector
 
 logging.basicConfig(level=logging.INFO)
@@ -74,6 +75,8 @@ def _help_text() -> str:
         "Я слежу за крипто-фьючерсами и присылаю алерт, когда по монете резко "
         "растёт число бычьих/медвежьих сигналов из рынка и новостей.\n\n"
         "Команды:\n"
+        "• <b>GO!!</b> — сравнить рынок и получить осторожную оценку импульса\n"
+        "• <b>/go</b> — то же самое, запустить скан рынка командой\n"
         "• <b>/coins</b> — какие монеты сейчас под колпаком\n"
         "• <b>/sub BTC</b> — подписаться на алерты по конкретной монете\n"
         "• <b>/unsub BTC</b> — отписаться\n"
@@ -111,6 +114,24 @@ async def cmd_start(message: Message):
         is_persistent=True,
     )
     await message.answer(_help_text(), reply_markup=keyboard)
+
+
+def _is_market_scan_request(text: str | None) -> bool:
+    return text is not None and text.strip().casefold().rstrip("!") == "go"
+
+
+@dp.message(Command("go"))
+@dp.message(lambda message: _is_market_scan_request(message.text))
+async def cmd_market_scan(message: Message):
+    logger.info("Запрошен скан рынка, chat_id=%s", message.chat.id)
+    status = await message.answer("⏳ Обновляю данные фьючерсного рынка и сравниваю монеты…")
+    try:
+        report = await asyncio.to_thread(scanner.scan_market)
+        text = scanner.format_report(report)
+    except Exception as exc:  # noqa: BLE001 - report the failed scan to the user
+        logger.exception("Скан рынка не выполнен")
+        text = f"Не удалось завершить скан рынка ({type(exc).__name__}). Попробуй позже."
+    await status.edit_text(text)
 
 
 @dp.message(Command("help"))
